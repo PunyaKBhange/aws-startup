@@ -1,0 +1,232 @@
+# GitHub Actions CI/CD Pipeline
+# Automated build, test, and deployment workflow
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+  
+jobs:
+  # Job 1: Lint and Test
+  test:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff black mypy pytest pytest-cov
+          pip install -r services/api/requirements.txt
+          pip install -r services/worker/requirements.txt
+      
+      - name: Lint with Ruff
+        run: |
+          ruff check services/ lambdas/
+      
+      - name: Format check with Black
+        run: |
+          black --check services/ lambdas/
+      
+      - name: Type check with MyPy
+        run: |
+          mypy services/ --ignore-missing-imports
+      
+      - name: Run tests
+        run: |
+          pytest tests/ --cov=services --cov-report=xml --cov-report=term
+      
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage.xml
+          flags: unittests
+  
+  # Job 2: Build Docker Images
+  build:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+      
+      - name: Build and push API image
+        env:
+          ECR_REPOSITORY: aws-startup/api-dev
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG services/api/
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+      
+      - name: Build and push Worker image
+        env:
+          ECR_REPOSITORY: aws-startup/worker-dev
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG services/worker/
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+      
+      - name: Scan images for vulnerabilities
+        run: |
+          # Use Trivy for container scanning
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy image --severity HIGH,CRITICAL \
+            $ECR_REGISTRY/aws-startup/api-dev:latest
+  
+  # Job 3: Deploy Infrastructure
+  deploy-infrastructure:
+    name: Deploy Infrastructure (Terraform)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Terraform Init
+        run: |
+          cd terraform/environments/dev
+          terraform init
+      
+      - name: Terraform Plan
+        run: |
+          cd terraform/environments/dev
+          terraform plan -out=tfplan
+      
+      - name: Terraform Apply
+        run: |
+          cd terraform/environments/dev
+          terraform apply -auto-approve tfplan
+  
+  # Job 4: Deploy Application
+  deploy-application:
+    name: Deploy to ECS
+    runs-on: ubuntu-latest
+    needs: deploy-infrastructure
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Update ECS API Service
+        run: |
+          aws ecs update-service \
+            --cluster aws-startup-cluster-dev \
+            --service aws-startup-api-service-dev \
+            --force-new-deployment
+      
+      - name: Update ECS Worker Service
+        run: |
+          aws ecs update-service \
+            --cluster aws-startup-cluster-dev \
+            --service aws-startup-worker-service-dev \
+            --force-new-deployment
+      
+      - name: Wait for deployment
+        run: |
+          aws ecs wait services-stable \
+            --cluster aws-startup-cluster-dev \
+            --services aws-startup-api-service-dev
+      
+      - name: Run smoke tests
+        run: |
+          # Get ALB DNS name
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names aws-startup-alb-dev \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text)
+          
+          # Health check
+          curl -f http://$ALB_DNS/health || exit 1
+          
+          echo "Deployment successful!"
+  
+  # Job 5: Deploy Lambda Functions
+  deploy-lambda:
+    name: Deploy Lambda Functions
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Package and deploy event processor
+        run: |
+          cd lambdas/event_processor
+          pip install -r requirements.txt -t .
+          zip -r function.zip .
+          aws lambda update-function-code \
+            --function-name event-processor-dev \
+            --zip-file fileb://function.zip
+      
+      - name: Package and deploy notifications
+        run: |
+          cd lambdas/notifications
+          pip install -r requirements.txt -t .
+          zip -r function.zip .
+          aws lambda update-function-code \
+            --function-name notifications-dev \
+            --zip-file fileb://function.zip
